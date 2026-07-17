@@ -1,4 +1,6 @@
-// Package gen parses fixture schema descriptions.
+// Package gen renders deterministic fixture payloads from a JSON schema
+// description. It depends only on the standard library and never performs
+// network or filesystem access, which keeps seeded runs reproducible.
 package gen
 
 import (
@@ -6,6 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand"
+	"strings"
+	"time"
 )
 
 // FieldType enumerates the value kinds a schema field may declare.
@@ -18,6 +24,10 @@ const (
 	TypeEnum      FieldType = "enum"
 	TypeID        FieldType = "id"
 )
+
+// baseTime anchors timestamp fields so identical seeds produce identical
+// payloads across machines, time zones and wall clocks.
+var baseTime = time.Date(2024, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 // Field describes one key of a generated record.
 type Field struct {
@@ -77,4 +87,75 @@ func (s *Schema) Validate() error {
 		}
 	}
 	return nil
+}
+
+// Generator renders records for one validated schema.
+type Generator struct {
+	schema *Schema
+	rnd    *rand.Rand
+	seq    int
+}
+
+// New returns a generator whose output depends only on the schema and seed.
+func New(schema *Schema, seed int64) *Generator {
+	return &Generator{schema: schema, rnd: rand.New(rand.NewSource(seed))}
+}
+
+// Next renders a single record and advances the sequence counter.
+func (g *Generator) Next() map[string]any {
+	g.seq++
+	record := make(map[string]any, len(g.schema.Fields))
+	for _, f := range g.schema.Fields {
+		record[f.Name] = g.value(f)
+	}
+	return record
+}
+
+// Generate renders count records in schema field order.
+func (g *Generator) Generate(count int) []map[string]any {
+	if count < 0 {
+		count = 0
+	}
+	out := make([]map[string]any, 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, g.Next())
+	}
+	return out
+}
+
+// value draws one field value from the seeded source.
+func (g *Generator) value(f Field) any {
+	switch f.Type {
+	case TypeInt:
+		if f.Max <= f.Min {
+			return f.Min
+		}
+		return f.Min + g.rnd.Intn(f.Max-f.Min+1)
+	case TypeEnum:
+		return f.Values[g.rnd.Intn(len(f.Values))]
+	case TypeTimestamp:
+		offset := time.Duration(g.rnd.Intn(90*24)) * time.Hour
+		return baseTime.Add(offset).Format(time.RFC3339)
+	case TypeID:
+		return fmt.Sprintf("%s-%06d", g.prefix(f), g.seq)
+	default:
+		return fmt.Sprintf("%s-%04d", g.prefix(f), g.rnd.Intn(10000))
+	}
+}
+
+// prefix returns the configured field prefix, defaulting to the field name.
+func (g *Generator) prefix(f Field) string {
+	if f.Prefix != "" {
+		return f.Prefix
+	}
+	return strings.ToLower(f.Name)
+}
+
+// WriteJSON encodes records as a JSON array, optionally indented.
+func WriteJSON(w io.Writer, records []map[string]any, indent bool) error {
+	enc := json.NewEncoder(w)
+	if indent {
+		enc.SetIndent("", "  ")
+	}
+	return enc.Encode(records)
 }
